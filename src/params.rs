@@ -105,6 +105,8 @@ pub struct Params {
     // --- output ----------------------------------------------------------------
     /// A crop must remove at least this fraction of the image area, otherwise nothing is cropped.
     pub min_removed_frac: f64,
+    /// Refine accepted portrait media crops using local interface patterns.
+    pub refine_ui: bool,
 }
 
 impl Default for Params {
@@ -152,6 +154,7 @@ impl Default for Params {
             w_flat_lines: 0.5,
             accept_score: 0.6,
             min_removed_frac: 0.01,
+            refine_ui: true,
         }
     }
 }

@@ -447,6 +447,43 @@ impl<'a> Search<'a> {
                 }
             }
         }
+        // A feed header or footer can win on area even when separated from
+        // the media by a solid band. Compare close alternatives sharing three
+        // sides, only for a full-width portrait viewport.
+        let outer = best?;
+        let r = outer.rect;
+        if r.width() != self.region.width() || self.region.height() <= self.region.width() {
+            return best;
+        }
+        let j = self.xs.iter().position(|&x| x == (r.x0, r.x1))?;
+        let strip = (r.width() / 60).max(2);
+        let mut rank = outer.score;
+        for (i, &(top, bottom)) in self.ys.iter().enumerate() {
+            let gap = if top == r.y0 && bottom + strip <= r.y1 {
+                Rect::new(r.x0, bottom, r.x1, bottom + strip)
+            } else if bottom == r.y1 && top >= r.y0 + strip {
+                Rect::new(r.x0, top - strip, r.x1, top)
+            } else {
+                continue;
+            };
+            if (bottom - top) * 3 < r.height() * 2 || self.prof.flat_int.rect_mean(&gap) < 0.80 {
+                continue;
+            }
+            let s = self.score(i, j);
+            let gain = s.inside_nonflat - outer.inside_nonflat;
+            let adjusted =
+                s.score + gain * 0.6 - (outer.min_support - s.min_support).max(0.0) * 0.1;
+            if s.valid
+                && s.score >= self.params.accept_score
+                && s.min_support >= self.params.strong_support
+                && gain > 0.04
+                && s.inside_flat_lines + 0.03 < outer.inside_flat_lines
+                && adjusted > rank
+            {
+                best = Some(s.candidate(self.rect(i, j)));
+                rank = adjusted;
+            }
+        }
         best
     }
 }

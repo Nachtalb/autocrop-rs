@@ -77,6 +77,7 @@ params_fields!(
     w_flat_lines: f64,
     accept_score: f64,
     min_removed_frac: f64,
+    refine_ui: bool,
 );
 
 /// Detector thresholds. `Params()` is the default; pass any field as a keyword to override it.

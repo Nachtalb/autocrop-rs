@@ -1,6 +1,10 @@
 //! Exercise the real binaries with a disposable dataset.
 use autocrop::RgbImage;
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 struct Dataset(PathBuf);
 impl Dataset {
@@ -65,4 +69,22 @@ fn report_and_strict_validation() {
     ] {
         assert!(out.join(file).is_file());
     }
+}
+
+#[test]
+fn local_ground_truth() {
+    // The local screenshots are private and are absent in CI.
+    if !Path::new("test/ground_truth/ground_truth.json").exists() {
+        return;
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_autocrop-eval"))
+        .args(["--samples", "test", "--max-error", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

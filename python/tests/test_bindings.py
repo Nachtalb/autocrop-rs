@@ -11,8 +11,8 @@ from PIL import Image
 
 import autocrop_rs
 
-EXAMPLE = Path(__file__).resolve().parents[3] / "autocrop" / "docs" / "example.jpg"
-EXAMPLE_BOX = (0, 822, 1194, 1492)
+EXAMPLE = Path(__file__).resolve().parents[2] / "docs" / "example.jpg"
+EXAMPLE_BOX = (0, 822, 1194, 1488)
 
 
 def synthetic_meme() -> tuple[np.ndarray, tuple[int, int, int, int]]:
@@ -70,6 +70,7 @@ def test_plain_noise_is_not_cropped() -> None:
 def test_params_kwargs_and_replace() -> None:
     default = autocrop_rs.Params()
     assert default.to_dict()["max_side"] == 800
+    assert default.replace(refine_ui=False).to_dict()["refine_ui"] is False
     custom = autocrop_rs.Params(max_side=400, accept_score=0.5)
     assert custom.to_dict()["max_side"] == 400
     assert custom.replace(accept_score=0.7).to_dict()["accept_score"] == 0.7
@@ -97,7 +98,7 @@ def test_file_bytes_and_crop_agree(tmp_path: Path) -> None:
     result = autocrop_rs.crop_file(EXAMPLE, out)
     assert result.box == EXAMPLE_BOX
     with Image.open(out) as cropped:
-        assert cropped.size == (1194, 670)
+        assert cropped.size == (1194, 666)
 
 
 def test_missing_file_raises_oserror(tmp_path: Path) -> None:
@@ -116,7 +117,7 @@ def test_crop_bytes_returns_encoded_crop(fmt: str, magic: bytes) -> None:
     assert data is not None
     assert data.startswith(magic)
     with Image.open(io.BytesIO(data)) as cropped:
-        assert cropped.size == (1194, 670)
+        assert cropped.size == (1194, 666)
 
 
 def test_crop_bytes_returns_none_without_crop() -> None:
@@ -141,7 +142,7 @@ def test_crop_bytes_to_file(tmp_path: Path) -> None:
     assert result.box == EXAMPLE_BOX
     with Image.open(out) as cropped:
         assert cropped.format == "WEBP"
-        assert cropped.size == (1194, 670)
+        assert cropped.size == (1194, 666)
 
 
 @pytest.mark.skipif(not EXAMPLE.exists(), reason="showcase image not available")
@@ -149,6 +150,6 @@ def test_cli_entry_point(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> N
     code = autocrop_rs.main([str(EXAMPLE), "--out", str(tmp_path)])
     assert code == 0
     assert (tmp_path / EXAMPLE.name).exists()
-    assert "box=Some((0, 822, 1194, 1492))" in capfd.readouterr().out
+    assert "box=Some((0, 822, 1194, 1488))" in capfd.readouterr().out
     assert autocrop_rs.main(["--help"]) == 0
     assert autocrop_rs.main([]) == 2
