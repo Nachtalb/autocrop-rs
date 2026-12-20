@@ -256,3 +256,41 @@ fn downscaled_boxes_map_back_to_original_pixels() {
     let scaled = Rect::new(truth.x0 * 3, truth.y0 * 3, truth.x1 * 3, truth.y1 * 3);
     assert_iou(result.rect, scaled, 0.95);
 }
+
+#[test]
+fn full_resolution_edges_survive_non_integer_scaling() {
+    for w in [421, 720, 1080] {
+        let h = w * 2 + 37;
+        let mut img = RgbImage::solid(w, h, [255; 3]);
+        let top = w / 3 + 2;
+        let photo = RgbImage::solid(w, w + 3, [42, 110, 142]);
+        paste(&mut img, &photo, 0, top);
+        assert_eq!(
+            find_crop(&img, &Params::default()).rect,
+            Some(Rect::new(0, top, w, top + w + 3))
+        );
+    }
+}
+
+#[test]
+fn saturated_footer_below_photo_is_removed() {
+    for bg in [[14, 14, 14], [249, 249, 249]] {
+        let mut img = RgbImage::solid(400, 800, bg);
+        sprinkle_text(&mut img, 10, 40, [118, 118, 118], 4);
+        paste(&mut img, &noise(400, 400, 123), 0, 180);
+        paste(&mut img, &RgbImage::solid(400, 50, [230, 100, 10]), 0, 580);
+        sprinkle_text(&mut img, 720, 750, [118, 118, 118], 5);
+        assert_eq!(
+            find_crop(&img, &Params::default()).rect,
+            Some(Rect::new(0, 180, 400, 580))
+        );
+    }
+}
+
+#[test]
+fn thin_playback_track_is_excluded() {
+    let (mut img, r) = phone_viewer();
+    paste(&mut img, &RgbImage::solid(360, 4, [112; 3]), 0, r.y1);
+    paste(&mut img, &RgbImage::solid(120, 4, [245; 3]), 0, r.y1);
+    assert_eq!(find_crop(&img, &Params::default()).rect, Some(r));
+}

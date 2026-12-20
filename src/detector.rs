@@ -45,14 +45,17 @@ pub struct Analysis {
 
 fn finalize(
     rect: &Rect,
-    scale: f64,
+    small: &RgbImage,
     img: &RgbImage,
     score: f64,
     reason: &str,
     params: &Params,
 ) -> CropResult {
     let full_area = (img.width * img.height) as f64;
-    let boxed = rect.scaled(1.0 / scale, img.width, img.height);
+    let mut boxed = crate::refine::map_edges(img, small, *rect);
+    if reason == "chrome" && params.refine_ui {
+        boxed = crate::ui::trim(img, boxed);
+    }
     let removed = 1.0 - boxed.area() as f64 / full_area;
     if removed < params.min_removed_frac {
         return CropResult {
@@ -98,7 +101,7 @@ pub fn analyze(img: &RgbImage, params: &Params) -> Analysis {
                     reason: "no-crop:grayscale-light".into(),
                 }
             } else {
-                finalize(&c.rect, scale, img, c.score, "chrome", params)
+                finalize(&c.rect, &small, img, c.score, "chrome", params)
             }
         }
         _ if bar_rect.area() < small.width * small.height => {
@@ -110,7 +113,7 @@ pub fn analyze(img: &RgbImage, params: &Params) -> Analysis {
                     reason: "no-crop:flat-inside".into(),
                 }
             } else {
-                finalize(&bar_rect, scale, img, nonflat, "letterbox", params)
+                finalize(&bar_rect, &small, img, nonflat, "letterbox", params)
             }
         }
         _ => CropResult {

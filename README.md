@@ -10,16 +10,16 @@ Finds the actual content inside a screenshot and crops away letterbox bars, app 
 
 A phone screenshot of a tweet with an embedded stream clip (1194 x 2560), the
 detector's view of it (row and column profiles along the edges, the chosen
-box in red), and the crop `autocrop` writes (1194 x 670).
+box in red), and a preview of the crop. Full-resolution edge refinement
+now produces a 1194 x 666 image.
 
 | input | analysis | crop |
 |---|---|---|
 | <img src="https://raw.githubusercontent.com/Nachtalb/autocrop-rs/main/docs/example.jpg" width="220" alt="input"> | <img src="https://raw.githubusercontent.com/Nachtalb/autocrop-rs/main/docs/example_debug.png" width="220" alt="analysis overlay"> | <img src="https://raw.githubusercontent.com/Nachtalb/autocrop-rs/main/docs/example_crop.jpg" width="220" alt="crop"> |
 
 ```
-$ autocrop docs/example.jpg --out out --time
-example.jpg: chrome score=0.86 box=Some((0, 822, 1194, 1492))
-  decode 16.6 ms, detect 11.0 ms (1194x2560)
+$ autocrop docs/example.jpg --out out
+example.jpg: chrome score=0.86 box=Some((0, 822, 1194, 1488))
 ```
 
 ## Usage
@@ -37,13 +37,60 @@ example.jpg: chrome score=0.86 box=Some((0, 822, 1194, 1492))
 ### Command line
 
 ```
-autocrop <files or folders>... [--out DIR] [--all] [--time]
+autocrop <files or folders>... [--out DIR] [--all] [--time] [--load-ahead N]
 ```
 
-Writes each cropped image under `--out` (default `out/crops`) with its
-original name, so do not point `--out` at the input folder. One line per file
-tells you the decision, its score and the box; `--all` also copies images that
-were not cropped, `--time` adds decode and detect times.
+The CLI reads files directly inside each input folder, in filename order.
+It writes cropped images to `--out` (default `out/crops`) using their original
+names. Use a separate output directory. Duplicate output names are rejected.
+With `--all`, unchanged images are also written using the image encoder.
+A decode or save error is reported per file. The CLI finishes the batch and
+returns a nonzero exit code if any files failed.
+
+For a large folder on Windows, run from the project root after a release build.
+
+```powershell
+.\target\release\autocrop.exe .\test\originals --out .\test\out --time --load-ahead 3
+```
+
+- `--load-ahead 3` is the default. Loading/decoding, detection/cropping and
+  encoding/saving run in separate stages. Both queues hold up to three images
+  each. Workers also hold active images and scratch space. One 1080 x 2340
+  decoded RGB image takes about 7.2 MiB.
+- `--load-ahead 1` reduces buffering and limits each stage to two workers.
+  Larger queues allow up to four workers per stage depending on CPU count.
+  Use `--load-ahead 0` for fully serial operation.
+- `--time` shows timings per file, throughput and how often the load and save
+  queues were full. Save time is zero when an image is skipped. Stage timings
+  overlap during parallel runs.
+
+### Validate labelled screenshots
+
+```powershell
+.\target\release\autocrop-eval.exe --samples test --out test\evaluation --max-error 2
+```
+
+Place originals in `test/originals/` and labels in
+`test/ground_truth/ground_truth.json`. Coordinates are in original pixels,
+with the right and bottom edges excluded.
+
+```json
+{
+  "post.jpg": {"box": [0, 200, 800, 1000], "should_crop": true},
+  "photo.jpg": {"box": [0, 0, 800, 1200], "should_crop": false}
+}
+```
+
+Only listed files are evaluated in this layout. The evaluator derives expected
+images from the boxes, so reference PNGs are optional. The older layout with
+`screenshots/`, `not screenshots/` and `ground_truth.json` also works.
+
+Open `test/evaluation/report.html` for side-by-side previews and full-resolution
+edge overlays. The numeric filenames correspond to zero-based indices in
+`results.json`'s samples array. Omit `--out` for a faster metrics-only run.
+Use `--explain post.jpg` to inspect one detection. With `--max-error N`, a
+wrong decision or any edge more than N pixels away fails the run. The local
+Rust regression test uses a two-pixel limit when the manifest is present.
 
 ### Rust
 
@@ -79,8 +126,8 @@ full API.
 
 ## How it works
 
-All work happens on a copy downscaled to at most 800 px on the long side;
-the box is mapped back to original coordinates at the end.
+The initial search uses a copy with at most 800 pixels on the long side.
+The final pass examines the original pixels.
 
 1. **Background colour** (`profiles::estimate_background`). Dominant colours
    of the outer band are candidates; the one that fills the most complete
@@ -117,17 +164,23 @@ the box is mapped back to original coordinates at the end.
    - area, as a small bonus so the outer game viewport beats an inner
      dialog box.
    The best valid rectangle is accepted above a score threshold.
-5. **Guards**. A crop must remove at least 1 percent of the area. Grayscale
+5. **Boundary refinement**. For portrait feeds, a smaller candidate can win
+   when a flat separator divides the media from a header or footer. Each axis
+   is mapped back independently and nearby edges are checked at full resolution.
+   For accepted full-width portrait crops, local colour and texture profiles
+   help remove action buttons, rows of controls, progress indicators and
+   symmetric white margins. Set `Params.refine_ui` to false to skip this last pass.
+6. **Guards**. A crop must remove at least 1 percent of the area. Grayscale
    images whose outside region is light are never cropped (manga pages).
    A bar-trim result whose interior is mostly background is discarded.
 
-Every threshold lives in `autocrop::Params` with a doc comment. The whole
+The configurable thresholds are documented in `autocrop::Params`. The whole
 pipeline is plain integer and float arithmetic over a few masks and prefix
 sums; there is no Canny, no Hough and no machine learning.
 
 ## Results
 
-Labelled sample set of 20 screenshots with manual crops and 12
+Original benchmark on a labelled sample set of 20 screenshots with manual crops and 12
 non-screenshots, release build:
 
 | metric | value |
@@ -143,6 +196,9 @@ progressive JPEG takes 16.6 ms against 11 ms for detection. Building with
 build is what ships.
 
 ## Limitations
+
+- UI refinement uses visual heuristics. Gradients, graphics that resemble
+  controls, and text embedded in a picture can still give ambiguous edges.
 
 - A caption box or text line that touches the content with no background
   gap between them is treated as part of the content.

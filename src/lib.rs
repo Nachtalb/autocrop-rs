@@ -26,6 +26,8 @@ pub mod image;
 pub mod letterbox;
 pub mod params;
 pub mod profiles;
+mod refine;
+mod ui;
 
 pub use detector::{Analysis, CropResult, analyze, crop_image, find_crop};
 pub use geometry::{Rect, iou};

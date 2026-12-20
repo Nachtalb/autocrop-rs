@@ -1,8 +1,6 @@
-//! `autocrop-eval`: run the detector over the labelled sample set and report metrics.
-//!
-//! The sample set is not part of the repository. `--samples DIR` points at a
-//! folder with `screenshots/` and `not screenshots/` subfolders and a
-//! `ground_truth.json` mapping each screenshot name to its manual crop box.
+//! Evaluate labelled originals and optionally generate an offline visual report.
+mod report;
+use report::Sample;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,45 +8,56 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use autocrop::chrome::{Scores, explain_rect, line_candidates};
-use autocrop::{Params, Rect, RgbImage, analyze, iou};
+use autocrop::{Params, Rect, RgbImage, analyze};
 use serde::Deserialize;
 
 const POSITIVE_DIR: &str = "screenshots";
 const NEGATIVE_DIR: &str = "not screenshots";
-const IOU_GOOD: f64 = 0.85;
+type Error = Box<dyn std::error::Error>;
 
 #[derive(Deserialize)]
 struct GroundTruth {
     #[serde(rename = "box")]
     rect: (usize, usize, usize, usize),
+    should_crop: Option<bool>,
 }
 
 struct Args {
     samples: PathBuf,
     ground_truth: PathBuf,
     explain: Vec<String>,
+    out: Option<PathBuf>,
+    max_error: Option<usize>,
 }
 
 fn parse_args() -> Result<Args, lexopt::Error> {
     use lexopt::prelude::*;
     let mut samples: Option<PathBuf> = None;
     let mut ground_truth: Option<PathBuf> = None;
+    let mut out = None;
+    let mut max_error = None;
     let mut explain = Vec::new();
     let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next()? {
         match arg {
+            Long("out") => out = Some(PathBuf::from(parser.value()?)),
+            Long("max-error") => max_error = Some(parser.value()?.parse()?),
             Long("samples") => samples = Some(PathBuf::from(parser.value()?)),
             Long("ground-truth") => ground_truth = Some(PathBuf::from(parser.value()?)),
             Long("explain") => explain.push(parser.value()?.to_string_lossy().into_owned()),
             Short('h') | Long("help") => {
                 println!(
-                    "usage: autocrop-eval --samples DIR [--ground-truth FILE] [--explain NAME]..."
+                    "usage: autocrop-eval --samples DIR [--ground-truth FILE] [--explain NAME]... [--out DIR] [--max-error PX]"
                 );
-                println!("  --samples DIR        folder with screenshots/ and not screenshots/");
                 println!(
-                    "  --ground-truth FILE  manual crop boxes (default DIR/ground_truth.json)"
+                    "  --samples DIR        folder with originals/ or screenshots/ and not screenshots/"
+                );
+                println!(
+                    "  --ground-truth FILE  defaults to DIR/ground_truth/ground_truth.json or DIR/ground_truth.json"
                 );
                 println!("  --explain NAME       print every measurement for one sample");
+                println!("  --out DIR            write HTML, JSON and visual comparisons");
+                println!("  --max-error PX       fail on a wrong decision or larger edge error");
                 std::process::exit(0);
             }
             _ => return Err(arg.unexpected()),
@@ -57,128 +66,134 @@ fn parse_args() -> Result<Args, lexopt::Error> {
     let Some(samples) = samples else {
         return Err("--samples DIR is required".into());
     };
-    let ground_truth = ground_truth.unwrap_or_else(|| samples.join("ground_truth.json"));
+    let ground_truth = ground_truth.unwrap_or_else(|| {
+        let nested = samples.join("ground_truth/ground_truth.json");
+        if nested.is_file() {
+            nested
+        } else {
+            samples.join("ground_truth.json")
+        }
+    });
     Ok(Args {
         samples,
         ground_truth,
         explain,
+        out,
+        max_error,
     })
 }
 
-fn sorted_images(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("png"))
-        })
-        .collect();
-    files.sort();
-    files
+fn jobs(
+    args: &Args,
+    truths: &BTreeMap<String, GroundTruth>,
+) -> Result<BTreeMap<String, (PathBuf, bool)>, Error> {
+    let mut jobs = BTreeMap::new();
+    let originals = args.samples.join("originals");
+    if originals.is_dir() {
+        for (name, t) in truths {
+            if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
+                return Err(format!("invalid sample name {name}").into());
+            }
+            jobs.insert(
+                name.clone(),
+                (originals.join(name), t.should_crop.unwrap_or(true)),
+            );
+        }
+    } else {
+        for (dir, positive) in [(POSITIVE_DIR, true), (NEGATIVE_DIR, false)] {
+            let folder = args.samples.join(dir);
+            if !folder.exists() {
+                continue;
+            }
+            for entry in std::fs::read_dir(folder)? {
+                let path = entry?.path();
+                if !autocrop::cli::is_image(&path) || !path.is_file() {
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if positive && !truths.contains_key(&name) {
+                    return Err(format!("missing label for {name}").into());
+                }
+                if jobs.insert(name.clone(), (path, positive)).is_some() {
+                    return Err(format!("duplicate label {name}").into());
+                }
+            }
+        }
+        for name in truths.keys() {
+            if !jobs.contains_key(name) {
+                return Err(format!("missing sample {name}").into());
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return Err("no labelled samples found".into());
+    }
+    Ok(jobs)
 }
 
-struct Sample {
-    name: String,
-    positive: bool,
-    predicted: Option<Rect>,
-    truth: Option<Rect>,
-    iou: f64,
-    reason: String,
-    millis: f64,
-}
-
-fn evaluate(args: &Args, truths: &BTreeMap<String, GroundTruth>, params: &Params) -> Vec<Sample> {
-    let mut jobs: Vec<(PathBuf, bool)> = sorted_images(&args.samples.join(POSITIVE_DIR))
-        .into_iter()
-        .map(|p| (p, true))
-        .collect();
-    jobs.extend(
-        sorted_images(&args.samples.join(NEGATIVE_DIR))
-            .into_iter()
-            .map(|p| (p, false)),
-    );
+fn evaluate(args: &Args) -> Result<(), Error> {
+    let truths: BTreeMap<String, GroundTruth> = serde_json::from_slice(
+        &std::fs::read(&args.ground_truth)
+            .map_err(|e| format!("{}: {e}", args.ground_truth.display()))?,
+    )?;
+    let jobs = jobs(args, &truths)?;
+    let params = Params::default();
+    for name in &args.explain {
+        if !jobs.contains_key(name) {
+            return Err(format!("unknown sample {name}").into());
+        }
+    }
     let mut results = Vec::new();
-    for (path, positive) in jobs {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let Ok(img) = RgbImage::load(&path) else {
-            eprintln!("cannot read {}", path.display());
+    for (name, (path, positive)) in jobs {
+        if !args.explain.is_empty() && !args.explain.contains(&name) {
             continue;
-        };
-        let start = Instant::now();
-        let analysis = analyze(&img, params);
-        let millis = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        let img = RgbImage::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let full = Rect::new(0, 0, img.width, img.height);
         let truth = if positive {
-            truths
-                .get(&name)
-                .map(|t| Rect::new(t.rect.0, t.rect.1, t.rect.2, t.rect.3))
+            let (l, t, r, b) = truths[&name].rect;
+            let rect = Rect::new(l, t, r, b);
+            if l >= r || t >= b || r > img.width || b > img.height || rect == full {
+                return Err(format!("invalid crop for {name}").into());
+            }
+            Some(rect)
         } else {
             None
         };
+        let start = Instant::now();
+        let analysis = analyze(&img, &params);
+        let millis = start.elapsed().as_secs_f64() * 1000.0;
+        if !args.explain.is_empty() {
+            explain(&name, &img, &analysis, truth, &params);
+        }
         let predicted = analysis.result.rect;
-        let score = iou(&predicted.unwrap_or(full), &truth.unwrap_or(full));
-        results.push(Sample {
-            name,
-            positive,
-            predicted,
-            truth,
-            iou: score,
-            reason: analysis.result.reason,
-            millis,
-        });
-    }
-    results
-}
-
-fn fmt_rect(r: Option<Rect>) -> String {
-    r.map_or_else(|| "None".to_string(), |r| format!("{:?}", r.as_tuple()))
-}
-
-fn print_table(results: &[Sample]) {
-    println!(
-        "{:<22} {:<4} {:>5}  {:<26} {:<26} reason",
-        "sample", "set", "iou", "predicted", "truth"
-    );
-    for r in results {
-        let hit = if r.positive {
-            r.iou >= IOU_GOOD
-        } else {
-            r.predicted.is_none()
-        };
-        let flag = if hit { "" } else { "  <-- MISS" };
+        let sample = Sample::new(name, predicted, truth, full, analysis.result.reason, millis);
         println!(
-            "{:<22} {:<4} {:>5.2}  {:<26} {:<26} {}{flag}",
-            r.name,
-            if r.positive { "pos" } else { "neg" },
-            r.iou,
-            fmt_rect(r.predicted),
-            fmt_rect(r.truth),
-            r.reason
+            "{}  {:<15} IoU {:.4}  delta {:?}  predicted {:?}  expected {:?}",
+            sample.name, sample.grade, sample.iou, sample.delta, sample.predicted, sample.expected
         );
+        if let Some(out) = &args.out {
+            report::images(
+                out,
+                results.len(),
+                &img,
+                predicted.unwrap_or(full),
+                truth.unwrap_or(full),
+            )?;
+        }
+        results.push(sample);
     }
-}
-
-fn print_summary(results: &[Sample]) {
-    let pos: Vec<&Sample> = results.iter().filter(|r| r.positive).collect();
-    let neg: Vec<&Sample> = results.iter().filter(|r| !r.positive).collect();
-    let hits = pos.iter().filter(|r| r.iou >= IOU_GOOD).count();
-    let mean_iou = pos.iter().map(|r| r.iou).sum::<f64>() / pos.len().max(1) as f64;
-    let false_crops = neg.iter().filter(|r| r.predicted.is_some()).count();
-    let mean_ms = results.iter().map(|r| r.millis).sum::<f64>() / results.len().max(1) as f64;
-    println!();
-    println!(
-        "positives: {hits}/{} with IoU >= {IOU_GOOD} (mean IoU {mean_iou:.3})",
-        pos.len()
-    );
-    println!("negatives: {false_crops}/{} false crops", neg.len());
-    println!("mean time: {mean_ms:.1} ms/image (detector only, excluding decode)");
+    report::summary(args.out.as_deref(), &results)?;
+    if let Some(limit) = args.max_error {
+        let failed = results
+            .iter()
+            .filter(|s| s.predicted.is_some() != s.expected.is_some() || s.max_error > limit)
+            .count();
+        if failed > 0 {
+            return Err(format!("{failed} samples failed the {limit}px limit").into());
+        }
+    }
+    Ok(())
 }
 
 fn print_scores(s: &Scores) {
@@ -200,20 +215,13 @@ fn print_scores(s: &Scores) {
     );
 }
 
-fn explain(args: &Args, name: &str, truths: &BTreeMap<String, GroundTruth>, params: &Params) {
-    let path = [POSITIVE_DIR, NEGATIVE_DIR]
-        .iter()
-        .map(|d| args.samples.join(d).join(name))
-        .find(|p| p.exists());
-    let Some(path) = path else {
-        println!("sample not found: {name}");
-        return;
-    };
-    let Ok(img) = RgbImage::load(&path) else {
-        println!("cannot read {}", path.display());
-        return;
-    };
-    let a = analyze(&img, params);
+fn explain(
+    name: &str,
+    img: &RgbImage,
+    a: &autocrop::Analysis,
+    truth: Option<Rect>,
+    params: &Params,
+) {
     println!(
         "== {name}: {}x{} -> {}x{} (scale {:.3})",
         img.width, img.height, a.small.width, a.small.height, a.scale
@@ -241,16 +249,23 @@ fn explain(args: &Args, name: &str, truths: &BTreeMap<String, GroundTruth>, para
         }
         None => println!("best candidate: none"),
     }
-    if let Some(t) = truths.get(name) {
+    if let Some(t) = truth {
         let s = a.scale;
         let gt = Rect::new(
-            ((t.rect.0 as f64 * s).round() as usize).min(a.small.width),
-            ((t.rect.1 as f64 * s).round() as usize).min(a.small.height),
-            ((t.rect.2 as f64 * s).round() as usize).min(a.small.width),
-            ((t.rect.3 as f64 * s).round() as usize).min(a.small.height),
+            ((t.x0 as f64 * s).round() as usize).min(a.small.width),
+            ((t.y0 as f64 * s).round() as usize).min(a.small.height),
+            ((t.x1 as f64 * s).round() as usize).min(a.small.width),
+            ((t.y1 as f64 * s).round() as usize).min(a.small.height),
         );
         println!("ground truth (small) {:?}", gt.as_tuple());
-        print_scores(&explain_rect(&a.profiles, &a.bar_rect, &gt, params));
+        if gt.x0 >= a.bar_rect.x0
+            && gt.x1 <= a.bar_rect.x1
+            && gt.y0 >= a.bar_rect.y0
+            && gt.y1 <= a.bar_rect.y1
+            && gt.area() > 0
+        {
+            print_scores(&explain_rect(&a.profiles, &a.bar_rect, &gt, params));
+        }
     }
     println!("result {:?}", a.result);
 }
@@ -263,32 +278,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !args.samples.is_dir() {
-        eprintln!("sample folder not found: {}", args.samples.display());
-        return ExitCode::from(2);
-    }
-    let truths: BTreeMap<String, GroundTruth> = match std::fs::read_to_string(&args.ground_truth) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("cannot parse {}: {e}", args.ground_truth.display());
-                return ExitCode::from(2);
-            }
-        },
+    match evaluate(&args) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("cannot read {}: {e}", args.ground_truth.display());
-            return ExitCode::from(2);
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
         }
-    };
-    let params = Params::default();
-    if !args.explain.is_empty() {
-        for name in &args.explain {
-            explain(&args, name, &truths, &params);
-        }
-        return ExitCode::SUCCESS;
     }
-    let results = evaluate(&args, &truths, &params);
-    print_table(&results);
-    print_summary(&results);
-    ExitCode::SUCCESS
 }

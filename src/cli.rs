@@ -2,23 +2,23 @@
 //! bindings (`uvx autocrop-rs`).
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
-
-use crate::{Params, RgbImage, find_crop};
+mod pipeline;
 
 const IMAGE_SUFFIXES: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
 
 const USAGE: &str = "\
-usage: autocrop <files or folders>... [--out DIR] [--all] [--time]
+usage: autocrop <files or folders>... [--out DIR] [--all] [--time] [--load-ahead N]
   --out DIR   folder for cropped images (default out/crops)
   --all       also write images that were not cropped
-  --time      print decode and detect time per image";
+  --load-ahead N  capacity of each image queue (default 3, 0 for serial)
+  --time      print decode, detect, save and queue statistics";
 
 struct Args {
     inputs: Vec<PathBuf>,
     out: PathBuf,
     all: bool,
     time: bool,
+    load_ahead: usize,
 }
 
 enum Parsed {
@@ -32,11 +32,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, lexopt::
     let mut out = PathBuf::from("out/crops");
     let mut all = false;
     let mut time = false;
+    let mut load_ahead = 3;
     let mut parser = lexopt::Parser::from_args(args);
     while let Some(arg) = parser.next()? {
         match arg {
             Short('o') | Long("out") => out = PathBuf::from(parser.value()?),
             Long("all") => all = true,
+            Long("load-ahead") => load_ahead = parser.value()?.parse()?,
             Long("time") => time = true,
             Short('h') | Long("help") => return Ok(Parsed::Help),
             Value(v) => inputs.push(PathBuf::from(v)),
@@ -51,74 +53,57 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, lexopt::
         out,
         all,
         time,
+        load_ahead,
     }))
 }
 
-fn is_image(path: &Path) -> bool {
+/// Whether the file extension is supported by the CLI.
+#[must_use]
+pub fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| IMAGE_SUFFIXES.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// Image files from a mix of files and directories (directories are not recursed).
-fn iter_images(inputs: &[PathBuf]) -> Vec<PathBuf> {
+fn iter_images(inputs: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for item in inputs {
         if item.is_dir() {
-            let mut entries: Vec<PathBuf> = std::fs::read_dir(item)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| is_image(p))
-                .collect();
-            entries.sort();
-            files.extend(entries);
+            let from = files.len();
+            for entry in std::fs::read_dir(item)? {
+                let p = entry?.path();
+                if is_image(&p) && p.is_file() {
+                    files.push(p);
+                }
+            }
+            files[from..].sort();
         } else if is_image(item) {
             files.push(item.clone());
         }
     }
-    files
+    Ok(files)
 }
 
 fn run_args(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    let files = iter_images(&args.inputs)?;
     std::fs::create_dir_all(&args.out)?;
-    let params = Params::default();
-    let (mut count, mut cropped) = (0, 0);
-    for path in iter_images(&args.inputs) {
-        let t0 = Instant::now();
-        let img = RgbImage::load(&path)?;
-        let t1 = Instant::now();
-        let result = find_crop(&img, &params);
-        let t2 = Instant::now();
-        count += 1;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let boxed = result.rect.map(|r| r.as_tuple());
-        println!(
-            "{name}: {} score={:.2} box={boxed:?}",
-            result.reason, result.score
-        );
-        if args.time {
-            println!(
-                "  decode {:.1} ms, detect {:.1} ms ({}x{})",
-                (t1 - t0).as_secs_f64() * 1000.0,
-                (t2 - t1).as_secs_f64() * 1000.0,
-                img.width,
-                img.height
-            );
+    let mut names = std::collections::HashSet::new();
+    for path in &files {
+        let name = path.file_name().ok_or("missing filename")?;
+        if !names.insert(name.to_string_lossy().to_lowercase()) {
+            return Err(format!(
+                "multiple inputs would write {}",
+                args.out.join(name).display()
+            )
+            .into());
         }
-        if let Some(rect) = &result.rect {
-            cropped += 1;
-            img.crop(rect).save(args.out.join(&name))?;
-        } else if args.all {
-            img.save(args.out.join(&name))?;
+        let dest = args.out.join(name);
+        if dest.exists() && path.canonicalize()? == dest.canonicalize()? {
+            return Err(format!("output would overwrite input {}", path.display()).into());
         }
     }
-    eprintln!("{cropped}/{count} images cropped -> {}", args.out.display());
-    Ok(())
+    pipeline::run(args, &files)
 }
 
 /// Run the command line with the given arguments (without the program name).

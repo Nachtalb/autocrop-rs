@@ -371,6 +371,20 @@ pub fn compute_profiles(img: &RgbImage, bg: &Background, params: &Params) -> Pro
         }
     }
 
+    // A resampled separator may straddle two rows. Only extend edges
+    // already spanning much of the row and require a sustained colour step.
+    for y in 2..h {
+        let row = &mut edge_h[y * w..(y + 1) * w];
+        let count = row.iter().filter(|&&v| v).count();
+        if count as f32 >= w as f32 * params.line_edge_min && count < w {
+            for (x, edge) in row.iter_mut().enumerate() {
+                let p = img.get(x, y);
+                *edge |= dist(p, img.get(x, y - 1)) > params.edge_tol / 2
+                    && dist(p, img.get(x, y - 2)) > params.edge_tol;
+            }
+        }
+    }
+
     let mut edge_h_cum = vec![0i32; h * (w + 1)];
     for y in 0..h {
         let mut acc = 0;
