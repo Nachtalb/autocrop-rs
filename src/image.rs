@@ -86,7 +86,7 @@ impl RgbImage {
     /// # Errors
     /// Any decoding error from the `image` crate.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ::image::ImageError> {
-        let decoded = ::image::open(path)?.to_rgb8();
+        let decoded = ::image::open(path)?.into_rgb8();
         let (w, h) = (decoded.width() as usize, decoded.height() as usize);
         let pixels = decoded
             .as_raw()
@@ -102,22 +102,22 @@ impl RgbImage {
     /// Any encoding error from the `image` crate.
     pub fn encode(&self, encoding: Encoding) -> Result<Vec<u8>, ::image::ImageError> {
         use ::image::{ExtendedColorType, ImageEncoder};
-        let raw: Vec<u8> = self.pixels.iter().flatten().copied().collect();
+        let raw = self.pixels.as_flattened();
         let (w, h) = (self.width as u32, self.height as u32);
         let mut out = Vec::new();
         match encoding {
             Encoding::Png => ::image::codecs::png::PngEncoder::new(&mut out).write_image(
-                &raw,
+                raw,
                 w,
                 h,
                 ExtendedColorType::Rgb8,
             )?,
             Encoding::Jpeg { quality } => {
                 ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-                    .write_image(&raw, w, h, ExtendedColorType::Rgb8)?;
+                    .write_image(raw, w, h, ExtendedColorType::Rgb8)?;
             }
             Encoding::WebPLossless => ::image::codecs::webp::WebPEncoder::new_lossless(&mut out)
-                .write_image(&raw, w, h, ExtendedColorType::Rgb8)?,
+                .write_image(raw, w, h, ExtendedColorType::Rgb8)?,
         }
         Ok(out)
     }
@@ -127,14 +127,14 @@ impl RgbImage {
     /// # Errors
     /// Any encoding error from the `image` crate.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ::image::ImageError> {
-        let raw: Vec<u8> = self.pixels.iter().flatten().copied().collect();
-        let buffer = ::image::RgbImage::from_raw(self.width as u32, self.height as u32, raw)
-            .ok_or_else(|| {
-                ::image::ImageError::Parameter(::image::error::ParameterError::from_kind(
-                    ::image::error::ParameterErrorKind::DimensionMismatch,
-                ))
-            })?;
-        buffer.save(path)
+        let raw = self.pixels.as_flattened();
+        ::image::save_buffer(
+            path,
+            raw,
+            self.width as u32,
+            self.height as u32,
+            ::image::ExtendedColorType::Rgb8,
+        )
     }
 }
 

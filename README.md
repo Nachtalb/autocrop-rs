@@ -37,13 +37,32 @@ example.jpg: chrome score=0.86 box=Some((0, 822, 1194, 1488))
 ### Command line
 
 ```
-autocrop <files or folders>... [--out DIR] [--all] [--time]
+autocrop <files or folders>... [--out DIR] [--all] [--time] [--load-ahead N]
 ```
 
-Writes each cropped image under `--out` (default `out/crops`) with its
-original name, so do not point `--out` at the input folder. One line per file
-tells you the decision, its score and the box; `--all` also copies images that
-were not cropped, `--time` adds decode and detect times.
+The CLI reads files directly inside each input folder, in filename order.
+It writes cropped images to `--out` (default `out/crops`) using their original
+names. Use a separate output directory. Duplicate output names are rejected.
+With `--all`, unchanged images are also written using the image encoder.
+A decode or save error is reported per file. The CLI finishes the batch and
+returns a nonzero exit code if any files failed.
+
+For a large folder on Windows, run from the project root after a release build.
+
+```powershell
+.\target\release\autocrop.exe .\test\originals --out .\test\out --time --load-ahead 3
+```
+
+- `--load-ahead 3` is the default. Loading/decoding, detection/cropping and
+  encoding/saving run in separate stages. Both queues hold up to three images
+  each. Workers also hold active images and scratch space. One 1080 x 2340
+  decoded RGB image takes about 7.2 MiB.
+- `--load-ahead 1` reduces buffering and limits each stage to two workers.
+  Larger queues allow up to four workers per stage depending on CPU count.
+  Use `--load-ahead 0` for fully serial operation.
+- `--time` shows timings per file, throughput and how often the load and save
+  queues were full. Save time is zero when an image is skipped. Stage timings
+  overlap during parallel runs.
 
 ### Validate labelled screenshots
 

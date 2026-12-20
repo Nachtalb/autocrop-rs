@@ -29,6 +29,47 @@ fn image() -> RgbImage {
 }
 
 #[test]
+fn pipeline_matches_serial_with_small_queues_and_failures() {
+    let dir = Dataset::new("batch");
+    let inputs = dir.0.join("originals");
+    let img = image();
+    for i in 0..18 {
+        img.save(inputs.join(format!("{i:02}.png"))).unwrap();
+    }
+    RgbImage::solid(20, 20, [0; 3])
+        .save(inputs.join("blank.png"))
+        .unwrap();
+    fs::write(inputs.join("bad.jpg"), b"broken").unwrap();
+    let mut stdout = None;
+    for depth in ["0", "1", "3"] {
+        let dest = dir.0.join(depth);
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(dest.join("01.png")).unwrap(); // force a write failure
+        let result = Command::new(env!("CARGO_BIN_EXE_autocrop"))
+            .arg(&inputs)
+            .arg("--out")
+            .arg(&dest)
+            .args(["--load-ahead", depth, "--all"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("2 files failed"));
+        assert_eq!(
+            stdout.get_or_insert_with(|| result.stdout.clone()),
+            &result.stdout
+        );
+        assert!(dest.join("blank.png").exists());
+        for i in 2..18 {
+            let file = format!("{i:02}.png");
+            assert_eq!(
+                fs::read(dest.join(&file)).unwrap(),
+                fs::read(dir.0.join("0").join(file)).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn report_and_strict_validation() {
     let dir = Dataset::new("eval");
     let labels = dir.0.join("ground_truth");
