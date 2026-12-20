@@ -45,6 +45,33 @@ original name, so do not point `--out` at the input folder. One line per file
 tells you the decision, its score and the box; `--all` also copies images that
 were not cropped, `--time` adds decode and detect times.
 
+### Validate labelled screenshots
+
+```powershell
+.\target\release\autocrop-eval.exe --samples test --out test\evaluation --max-error 2
+```
+
+Place originals in `test/originals/` and labels in
+`test/ground_truth/ground_truth.json`. Coordinates are in original pixels,
+with the right and bottom edges excluded.
+
+```json
+{
+  "post.jpg": {"box": [0, 200, 800, 1000], "should_crop": true},
+  "photo.jpg": {"box": [0, 0, 800, 1200], "should_crop": false}
+}
+```
+
+Only listed files are evaluated in this layout. The evaluator derives expected
+images from the boxes, so reference PNGs are optional. The older layout with
+`screenshots/`, `not screenshots/` and `ground_truth.json` also works.
+
+Open `test/evaluation/report.html` for side-by-side previews and full-resolution
+edge overlays. The numeric filenames correspond to zero-based indices in
+`results.json`'s samples array. Omit `--out` for a faster metrics-only run.
+Use `--explain post.jpg` to inspect one detection. With `--max-error N`, a
+wrong decision or any edge more than N pixels away fails the run.
+
 ### Rust
 
 ```rust

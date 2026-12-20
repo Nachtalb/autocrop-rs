@@ -54,7 +54,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, lexopt::
     }))
 }
 
-fn is_image(path: &Path) -> bool {
+/// Whether the file extension is supported by the CLI.
+#[must_use]
+pub fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| IMAGE_SUFFIXES.contains(&e.to_ascii_lowercase().as_str()))
